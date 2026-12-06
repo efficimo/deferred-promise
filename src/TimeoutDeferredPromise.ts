@@ -1,22 +1,25 @@
 import { DeferredPromise } from "./DeferredPromise.ts";
 
-function resolveMessage(
-  message: string | ((ms: number) => string) | undefined,
-  ms: number,
-): string {
-  return typeof message === "function"
-    ? message(ms)
-    : (message ?? `Deferred timed out after ${ms}ms`);
+/**
+ * What a timed-out deferred rejects with: a message, or a factory called when the timer fires
+ * that returns a message or the error itself (e.g. an instance of an application error class).
+ */
+export type TimeoutReason = string | ((timeoutMs: number) => string | Error);
+
+function timeoutError(reason: TimeoutReason | undefined, ms: number): Error {
+  const value = typeof reason === "function" ? reason(ms) : reason;
+  if (value instanceof Error) return value;
+  return new Error(value ?? `Deferred timed out after ${ms}ms`);
 }
 
 export class TimeoutDeferredPromise<T> extends DeferredPromise<T> {
   private _timer: ReturnType<typeof setTimeout>;
   private _timeoutMs: number;
-  private _message: string | ((ms: number) => string) | undefined;
+  private _reason: TimeoutReason | undefined;
 
   constructor(
     timeoutMs: number,
-    message?: string | ((timeoutMs: number) => string),
+    reason?: TimeoutReason,
     executor?: (
       resolve: (value: T | PromiseLike<T>) => void,
       reject: (reason?: unknown) => void,
@@ -25,20 +28,14 @@ export class TimeoutDeferredPromise<T> extends DeferredPromise<T> {
     super(executor);
 
     this._timeoutMs = timeoutMs;
-    this._message = message;
-    this._timer = setTimeout(
-      () => this.reject(new Error(resolveMessage(message, timeoutMs))),
-      timeoutMs,
-    );
+    this._reason = reason;
+    this._timer = setTimeout(() => this.reject(timeoutError(reason, timeoutMs)), timeoutMs);
   }
 
   extendTimeout(timeoutMs = this._timeoutMs): void {
     if (!this.isPending) return;
     clearTimeout(this._timer);
-    this._timer = setTimeout(
-      () => this.reject(new Error(resolveMessage(this._message, timeoutMs))),
-      timeoutMs,
-    );
+    this._timer = setTimeout(() => this.reject(timeoutError(this._reason, timeoutMs)), timeoutMs);
   }
 
   override resolve(value: T | PromiseLike<T>): void {
