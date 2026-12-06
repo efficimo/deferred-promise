@@ -69,4 +69,30 @@ describe("TimeoutDeferredPromise", () => {
     d.extendTimeout();
     assert.equal(d.status, "fulfilled");
   });
+
+  it("rejects with the error returned by the reason factory", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    class AppTimeout extends Error {}
+    const d = new TimeoutDeferredPromise<string>(1000, (ms) => new AppTimeout(`app ${ms}`));
+    t.mock.timers.tick(1000);
+    await assert.rejects(d, (error) => {
+      assert.ok(error instanceof AppTimeout);
+      assert.equal((error as Error).message, "app 1000");
+      return true;
+    });
+  });
+
+  it("calls the reason factory when the timer fires, with the extended delay", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    let calls = 0;
+    const d = new TimeoutDeferredPromise<string>(1000, (ms) => {
+      calls++;
+      return new Error(`after ${ms}`);
+    });
+    d.extendTimeout(3000);
+    assert.equal(calls, 0);
+    t.mock.timers.tick(3000);
+    await assert.rejects(d, /after 3000/);
+    assert.equal(calls, 1);
+  });
 });

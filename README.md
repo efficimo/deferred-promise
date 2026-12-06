@@ -100,7 +100,7 @@ new TimeoutDeferredPromise<T>(timeoutMs, message?, executor?)
 | Parameter | Type | Description |
 |---|---|---|
 | `timeoutMs` | `number` | Delay in milliseconds before auto-rejection |
-| `message` | `string \| (ms: number) => string` | Custom error message or factory. Defaults to `Deferred timed out after {ms}ms`. |
+| `reason` | `string \| (ms: number) => string \| Error` | What it rejects with: a message, or a factory called when the timer fires that returns a message or the error itself. Defaults to `Deferred timed out after {ms}ms`. |
 | `executor` | `function` | Optional executor, runs alongside the timer |
 
 | Member | Description |
@@ -118,6 +118,9 @@ const deferred = new TimeoutDeferredPromise<string>(5000, 'Request timed out');
 
 // dynamic message
 const deferred = new TimeoutDeferredPromise<string>(5000, ms => `Timed out after ${ms}ms`);
+
+// your own error class, built when the timer fires
+const deferred = new TimeoutDeferredPromise<string>(5000, ms => new RequestTimeoutError(id, ms));
 
 // extend the timer (e.g. on activity)
 deferred.extendTimeout();        // reset to original 5000ms
@@ -160,21 +163,26 @@ const aborted = new AbortDeferredPromise<string>(AbortSignal.abort());
 
 ### `DeferredMap<K, T>`
 
-A `Map`-like structure of `DeferredPromise` instances, auto-created on first access by key. Designed for request/response correlation patterns (RPC, WebSocket, message queues).
+A `Map`-like structure of `DeferredPromise` instances, keyed for request/response correlation patterns (RPC, WebSocket, message queues). An entry can carry its own timeout.
 
 ```typescript
-new DeferredMap<K, T>()
+new DeferredMap<K, T>(defaults?: { timeoutMs?, timeout? })
 ```
 
 | Member | Description |
 |---|---|
 | `size` | Number of pending entries |
 | `has(key)` | Returns `true` if an entry exists for this key |
-| `get(key)` | Returns the deferred for this key, creating it if absent |
-| `resolve(key, value)` | Resolves the entry and removes it from the map |
-| `reject(key, reason?)` | Rejects the entry and removes it from the map |
+| `create(key, { timeoutMs?, timeout? }?)` | Creates the entry; throws if one is already pending. With `timeoutMs`, the entry rejects with `timeout` (same as `TimeoutDeferredPromise`'s `reason`) and leaves the map |
+| `get(key)` | Returns the deferred for this key, creating it (with the map's defaults) if absent |
+| `resolve(key, value)` | Resolves the entry and removes it. Returns `false` if there was none — never creates one |
+| `reject(key, reason?)` | Rejects the entry and removes it. Returns `false` if there was none |
 | `delete(key)` | Rejects the entry with a deletion error and removes it |
-| `clear()` | Rejects all pending entries and empties the map |
+| `clear(reason?)` | Rejects all pending entries (with `reason` if given) and empties the map |
+
+The map owns its entries: one it rejects — on timeout, `delete` or `clear` — is never reported as an unhandled rejection, even if nobody awaits it. Whoever awaits it still sees the rejection.
+
+Prefer `create` for correlation: a reply for an unknown or expired key then finds nothing (`resolve` returns `false`), and reusing a key by mistake throws.
 
 ```typescript
 import { DeferredMap } from '@efficimo/deferred-promise';
@@ -286,24 +294,14 @@ import { DeferredMap } from '@efficimo/deferred-promise';
 
 type RpcResponse = { result: unknown };
 
-const pending = new DeferredMap<string, RpcResponse>();
-const timers = new Map<string, ReturnType<typeof setTimeout>>();
+const pending = new DeferredMap<string, RpcResponse>({ timeoutMs: 10_000 });
 let callCounter = 0;
 
 function call(method: string, params: unknown): Promise<RpcResponse> {
   const callId = `${method}-${++callCounter}`;
 
-  // get() creates the deferred and registers it under the key — return that
-  // very instance, otherwise resolve(callId, ...) would settle a different promise
-  const deferred = pending.get(callId);
-
-  timers.set(
-    callId,
-    setTimeout(() => {
-      timers.delete(callId);
-      pending.reject(callId, new Error(`RPC "${method}" timed out`));
-    }, 10_000),
-  );
+  // create() registers the deferred under the key, with its timeout
+  const deferred = pending.create(callId, { timeout: () => new Error(`RPC "${method}" timed out`) });
 
   socket.send(JSON.stringify({ callId, method, params }));
 
@@ -313,20 +311,18 @@ function call(method: string, params: unknown): Promise<RpcResponse> {
 socket.on('message', (raw: string) => {
   const { callId, result, error } = JSON.parse(raw);
 
-  clearTimeout(timers.get(callId));
-  timers.delete(callId);
-
+  // a late reply (after the timeout) finds nothing: resolve/reject return false
   if (error) pending.reject(callId, error);
   else pending.resolve(callId, { result });
 });
 
-socket.on('close', () => pending.clear());
+socket.on('close', () => pending.clear(new Error('Connection closed')));
 
 // usage
 const { result } = await call('getUser', { id: 42 });
 ```
 
-> `DeferredMap` always stores plain `DeferredPromise` instances, so a per-call timeout is driven from the outside via `reject(key, reason)`. Use `TimeoutDeferredPromise` directly when a call is not correlated by key.
+> Use `TimeoutDeferredPromise` directly when a call is not correlated by key.
 
 ---
 
